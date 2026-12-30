@@ -38,8 +38,11 @@ pub enum Key {
     End,
     PageUp,
     PageDown,
+    F11,
     Backspace,
     Delete,
+    F2,
+    F9,
     Character(char),
     Other(u32),
 }
@@ -57,6 +60,10 @@ pub enum ImeEvent {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
+    FileHovered(std::path::PathBuf),
+    SystemDragMoved(LogicalPoint),
+    FileDropped(std::path::PathBuf),
+    FileHoverCancelled,
     PointerMoved(LogicalPoint),
     PointerDown(MouseButton),
     PointerUp(MouseButton),
@@ -291,6 +298,8 @@ pub struct InputState {
     pub focus: FocusManager,
     pub window_focused: bool,
     pub ime_active: bool,
+    /// Actual nonempty preedit, distinct from an enabled IME input context.
+    pub ime_composing: bool,
 }
 
 impl InputState {
@@ -319,6 +328,12 @@ impl InputState {
         let mut consumed = false;
         let mut target = None;
         match &event {
+            InputEvent::FileHovered(_)
+            | InputEvent::FileDropped(_)
+            | InputEvent::FileHoverCancelled => {}
+            InputEvent::SystemDragMoved(position) => {
+                self.pointer = *position;
+            }
             InputEvent::PointerMoved(position) => {
                 self.pointer = *position;
                 self.hovered = HitRegion::hit_test(*position, regions).map(|region| region.id);
@@ -373,8 +388,12 @@ impl InputState {
             InputEvent::Ime(ime) => {
                 match ime {
                     ImeEvent::Start => self.ime_active = true,
-                    ImeEvent::End => self.ime_active = false,
-                    ImeEvent::Update { .. } | ImeEvent::Commit(_) => {}
+                    ImeEvent::End => {
+                        self.ime_active = false;
+                        self.ime_composing = false;
+                    }
+                    ImeEvent::Update { text, .. } => self.ime_composing = !text.is_empty(),
+                    ImeEvent::Commit(_) => self.ime_composing = false,
                 }
                 target = self.focus.focused();
             }
@@ -387,6 +406,7 @@ impl InputState {
                     self.buttons_down.clear();
                     self.hovered = None;
                     self.modifiers = Modifiers::default();
+                    self.ime_composing = false;
                 }
             }
         }
@@ -413,6 +433,26 @@ impl FocusManager {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn file_events_preserve_path_focus_and_pointer_capture() {
+        let mut input = super::InputState::default();
+        input
+            .focus
+            .set_tab_order([(super::WidgetId(7), true, true)]);
+        input.set_focus(Some(super::WidgetId(7)));
+        input.capture_pointer(super::WidgetId(9));
+        let path = std::path::PathBuf::from("D:/music/партия.mid");
+        for event in [
+            super::InputEvent::FileHovered(path.clone()),
+            super::InputEvent::FileDropped(path),
+            super::InputEvent::FileHoverCancelled,
+        ] {
+            let result = input.route(event.clone(), &[]);
+            assert_eq!(result.event, event);
+            assert_eq!(input.focused(), Some(super::WidgetId(7)));
+        }
+        assert!(input.release_pointer(super::WidgetId(9)));
+    }
     use super::*;
     use crate::LogicalRect;
 
@@ -671,6 +711,15 @@ mod tests {
     #[test]
     fn window_focus_loss_clears_held_modifiers_buttons_and_capture() {
         let mut input = InputState::default();
+        input.route(InputEvent::Ime(ImeEvent::Start), &[]);
+        input.route(
+            InputEvent::Ime(ImeEvent::Update {
+                text: "あ".into(),
+                selection: None,
+            }),
+            &[],
+        );
+        assert!(input.ime_composing);
         input.route(
             InputEvent::ModifiersChanged(Modifiers {
                 shift: true,
@@ -682,6 +731,10 @@ mod tests {
         assert!(input.modifiers.shift);
         input.route(InputEvent::WindowFocused(false), &[]);
         assert_eq!(input.modifiers, Modifiers::default());
+        assert!(
+            !input.ime_composing,
+            "lost preedit must not suppress ordinary text on refocus"
+        );
         // A key-up lost while unfocused must not leave Shift latched for Tab.
         input
             .focus
@@ -844,10 +897,7 @@ mod tests {
 
         // Open modal dialog: push new scope
         focus.push_scope(
-            [
-                (WidgetId(10), true, true),
-                (WidgetId(11), true, true),
-            ],
+            [(WidgetId(10), true, true), (WidgetId(11), true, true)],
             Some(WidgetId(10)),
         );
         assert!(focus.has_active_scope());

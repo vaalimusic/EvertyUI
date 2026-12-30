@@ -202,10 +202,21 @@ impl TextSystem {
         Self::with_cache_limits(DEFAULT_GLYPH_CAPACITY, DEFAULT_CACHE_BYTES)
     }
 
+    /// Choose a platform UI font family using the installed font catalog.
+    /// The default constructor remains deterministic and unchanged.
+    pub fn for_desktop_ui() -> Self {
+        Self::with_font_system(crate::platform::system_font::new_font_system(),
+            DEFAULT_GLYPH_CAPACITY, DEFAULT_CACHE_BYTES)
+    }
+
     /// Custom limits are useful for deterministic stress tests and constrained apps.
     pub fn with_cache_limits(capacity_glyphs: usize, capacity_bytes: usize) -> Self {
+        Self::with_font_system(FontSystem::new(), capacity_glyphs, capacity_bytes)
+    }
+
+    fn with_font_system(fonts: FontSystem, capacity_glyphs: usize, capacity_bytes: usize) -> Self {
         Self {
-            fonts: FontSystem::new(),
+            fonts,
             rasterizer: SwashCache::new(),
             cache: HashMap::new(),
             recency: BTreeMap::new(),

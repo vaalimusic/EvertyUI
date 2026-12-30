@@ -8,14 +8,20 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cursor;
+pub mod decorative_assets;
 pub mod dialog;
 pub mod dpi;
 pub mod geometry;
 mod highlight;
 pub mod input;
+pub mod interaction;
+pub mod item_scrollbar;
 pub mod layout;
+pub mod materials;
 pub mod platform;
 pub mod popup;
+pub mod popup_menu;
 pub mod renderer;
 pub mod scroll;
 pub mod semantics;
@@ -27,24 +33,43 @@ pub mod tooltip;
 pub mod virtual_list;
 pub mod widgets;
 pub mod window;
+pub mod workspace_chrome;
 
+pub use cursor::{CursorKind, CursorSizeBucket};
+pub use decorative_assets::{
+    CachedDecorativeTexture, DecorativeAssetCache, DecorativeAssetId, MAX_DECORATIVE_CACHE_BYTES,
+};
 pub use dialog::{ConfirmChoice, ConfirmationDialog, Dialog, DialogAction};
 pub use dpi::{DpiScale, DpiScaleError};
 pub use geometry::{
-    Constraints, Insets, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, PhysicalPoint,
-    PhysicalPx, PhysicalRect, PhysicalSize,
+    CanvasPoint, Constraints, Insets, LogicalPoint, LogicalPx, LogicalRect, LogicalSize,
+    MusicalPoint, PhysicalPoint, PhysicalPx, PhysicalRect, PhysicalSize, ScreenPoint, ScreenRect,
+    WidgetPoint, WindowPoint,
 };
 pub use highlight::ItemHighlights;
 pub use input::{
     resolve_cursor, ClickTracker, FocusManager, HitRegion, ImeEvent, InputEvent, InputState, Key,
     Modifiers, MouseButton, RoutedEvent, WidgetId,
 };
+pub use interaction::{
+    paint_interaction_debug_overlay, split_horizontal_zones, CaptureFinish, ConflictReason,
+    CoordFrame, EventRouter, HitResult, InputIsolationMode, InputSurface, InteractionAction,
+    InteractionDebugSnapshot, InteractionEngine, InteractionState, LayoutObject, LayoutSnapshot,
+    PointerCapture, ResizeConstraints, ResizeController, ResizeEdge, ResizeZoneConfig,
+    RouteOutcome, ViewportTransform, DEFAULT_DRAG_THRESHOLD_PX,
+};
+pub use item_scrollbar::ItemScrollbar;
 pub use layout::{
     layout, Alignment, FlexChild, LayoutBox, LayoutId, LayoutKind, LayoutNode, LayoutResult,
     MainAxis,
 };
+pub use materials::{GradientDirection, LinearGradient, SoftGlassParams, SurfaceMaterial};
 pub use popup::{
     anchored_placement, PopupEventResult, PopupId, PopupManager, PopupPointerResult, PopupState,
+};
+pub use popup_menu::{
+    PopupMenu, PopupMenuEvent, PopupMenuItem, PopupMenuState, DEFAULT_POPUP_MENU_WIDTH,
+    POPUP_MENU_ICON_SIZE, POPUP_MENU_ITEM_HEIGHT, POPUP_MENU_PADDING,
 };
 pub use renderer::{
     logical_viewport, raster_rect, BitmapIcon, IconId, LogicalPxValue, PaintBuilder, PaintCommand,
@@ -63,20 +88,30 @@ pub use text::{
 pub use text_field::{
     caret_visible, Clipboard, Movement, TextDisplayMode, TextEdit, TextField,
 };
-pub use theme::{Color, Theme, ThemeColors, ThemeMetrics};
+pub use theme::{Color, DesignTokens, Theme, ThemeColors, ThemeMetrics, TypographyScale};
 pub use tooltip::{TooltipManager, TooltipPlacement, TooltipTarget};
 pub use virtual_list::{ItemId, KeyedSelection, VirtualList};
 pub use widgets::{
-    Button, ButtonState, ButtonVariant, CheckState, Checkbox, HorizontalTextAlign, IconButton,
-    Label, Switch, TabBar, TabEvent, TabItem, WidgetEvent,
+    step_hover_transition, Button, ButtonState, ButtonVariant, CheckState, Checkbox,
+    HorizontalTextAlign, IconButton, Label, ParameterAction, ParameterControlKind,
+    ParameterControlSpec, ParameterControlState, ParameterGesture, Switch, TabBar, TabEvent, TabItem, WidgetEvent,
 };
 pub use window::{
     CloseStage, CursorIcon, UiClock, UiWindow, WindowCloseHandler, WindowId, WindowMetricsChange,
     WindowRegistry, WindowState,
 };
+pub use workspace_chrome::{
+    ComputedTabRect, SessionIndicator, TabBarLayout, TitleBarAction, TitleBarDragOutcome,
+    TitleBarDragTracker, TitleBarLayout, WorkspacePlatform, WorkspaceTabBar, WorkspaceTabId,
+    WorkspaceTabKind, WorkspaceTabSpec, WorkspaceTitleBar, MACOS_TRAFFIC_LIGHT_INSET,
+    WORKSPACE_TAB_CLOSE_HIT_SIZE, WORKSPACE_TAB_GAP, WORKSPACE_TAB_HEIGHT,
+    WORKSPACE_TAB_HOME_WIDTH, WORKSPACE_TAB_MIN_WIDTH, WORKSPACE_TAB_PREFERRED_WIDTH,
+    WORKSPACE_TITLEBAR_HEIGHT,
+};
 pub use platform::runner::{
     compose_rgba_over_rgb, AppHandler, AppRunner, AppWindowContext, SoftPresenter, WindowConfig,
 };
+pub use platform::titlebar::{system_double_click_action, TitleBarDoubleClickAction};
 
 /// Current crate version, useful to Gallery diagnostics without importing
 /// package metadata at runtime.

@@ -7,8 +7,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     Color, HitRegion, IconId, InputEvent, InputState, Key, LayoutId, LayoutNode, LogicalPoint,
-    LogicalPx, LogicalRect, LogicalSize, Modifiers, PaintBuilder, PaintLayer, TextLayout, TextStyle,
-    TextSystem, Theme, WidgetId,
+    LogicalPx, LogicalRect, LogicalSize, Modifiers, PaintBuilder, PaintLayer, TextLayout,
+    TextStyle, TextSystem, Theme, WidgetId,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -135,6 +135,10 @@ impl IconButton {
     pub fn variant(mut self, variant: ButtonVariant) -> Self {
         self.0.variant = variant;
         self
+    }
+
+    pub fn set_icon(&mut self, icon: IconId) {
+        self.0.icon = Some(icon);
     }
 
     /// Tint the icon with a state colour (`None` restores the theme colour).
@@ -756,7 +760,11 @@ impl Checkbox {
             } else {
                 colors.text_disabled
             };
-            builder.text(LogicalPoint::new(label_x, label_y), label_layout, text_color);
+            builder.text(
+                LogicalPoint::new(label_x, label_y),
+                label_layout,
+                text_color,
+            );
         }
     }
 }
@@ -949,7 +957,11 @@ impl Switch {
             } else {
                 colors.text_disabled
             };
-            builder.text(LogicalPoint::new(label_x, label_y), label_layout, text_color);
+            builder.text(
+                LogicalPoint::new(label_x, label_y),
+                label_layout,
+                text_color,
+            );
         }
     }
 }
@@ -1026,7 +1038,11 @@ impl TabBar {
         if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
             self.tabs.remove(pos);
             if self.active_tab == Some(tab_id) {
-                self.active_tab = self.tabs.get(pos).or_else(|| self.tabs.last()).map(|t| t.id);
+                self.active_tab = self
+                    .tabs
+                    .get(pos)
+                    .or_else(|| self.tabs.last())
+                    .map(|t| t.id);
             }
             true
         } else {
@@ -1517,5 +1533,273 @@ mod tests {
             Some(TabEvent::Selected(WidgetId(3)))
         );
         assert_eq!(bar.active_tab, Some(WidgetId(3)));
+    }
+
+    #[test]
+    fn parameter_control_ctrl_click_resets_to_default_and_locks_pointer_up() {
+        let spec = ParameterControlSpec {
+            kind: ParameterControlKind::Gain,
+            min_value: 0.0,
+            max_value: 1.0,
+            default_value: 0.76, // 0.00 dB unity norm (NOT 0.0!)
+            step: 0.02,
+            fine_step: 0.004,
+            reset_on_double_click: true,
+        };
+        let mut gesture = ParameterGesture::default();
+        // Ctrl+Click has priority over drag/jump and locks against PointerUp overwrite
+        let action = gesture.pointer_down(
+            &spec,
+            0.35,
+            0.10,
+            Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+            false,
+            false,
+        );
+        assert_eq!(action, ParameterAction::ResetToDefault(0.76));
+        assert!(gesture.reset_locked());
+        // Dragging or releasing after Ctrl+Click reset must NOT change the reset value
+        assert_eq!(
+            gesture.pointer_move(&spec, 0.90, 100.0, false),
+            ParameterAction::None
+        );
+        assert_eq!(gesture.pointer_up(), ParameterAction::None);
+        assert!(!gesture.reset_locked());
+    }
+
+    #[test]
+    fn parameter_control_double_click_wheel_shift_drag_and_escape() {
+        let spec = ParameterControlSpec {
+            kind: ParameterControlKind::Pan,
+            min_value: -1.0,
+            max_value: 1.0,
+            default_value: 0.0,
+            step: 0.05,
+            fine_step: 0.01,
+            reset_on_double_click: true,
+        };
+        let mut gesture = ParameterGesture::default();
+        // Double click on numeric readout -> BeginNumericEdit
+        assert_eq!(
+            gesture.pointer_down(&spec, 0.5, 0.5, Modifiers::default(), true, true),
+            ParameterAction::BeginNumericEdit
+        );
+        // Double click on control itself -> ResetToDefault
+        assert_eq!(
+            gesture.pointer_down(&spec, 0.5, 0.5, Modifiers::default(), true, false),
+            ParameterAction::ResetToDefault(0.0)
+        );
+        // Wheel & Shift+Wheel
+        assert!(
+            (match gesture.wheel(&spec, 0.0, 1.0, false) {
+                ParameterAction::Changed(v) => v,
+                _ => panic!("expected Changed"),
+            } - 0.05)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (match gesture.wheel(&spec, 0.0, 1.0, true) {
+                ParameterAction::Changed(v) => v,
+                _ => panic!("expected Changed"),
+            } - 0.01)
+                .abs()
+                < 1e-9
+        );
+        // Drag + Escape cancels back to initial value
+        let _ = gesture.pointer_down(&spec, 0.4, 0.0, Modifiers::default(), false, false);
+        assert!(matches!(
+            gesture.pointer_move(&spec, 50.0, 100.0, true),
+            ParameterAction::Changed(_)
+        ));
+        assert_eq!(gesture.escape_cancel(), ParameterAction::Cancelled(0.4));
+    }
+}
+
+/// Kind of host-owned numeric parameter control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParameterControlKind {
+    Slider,
+    Fader,
+    Knob,
+    Numeric,
+    Gain,
+    Pan,
+}
+
+/// Visual interaction state for a host-owned parameter control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParameterControlState {
+    Normal,
+    Hover,
+    Pressed,
+    Active,
+    Dragging,
+    Disabled,
+    Focused,
+}
+
+/// Advances fast 65 ms hover transition (`0.0..=1.0`) without delaying events.
+pub fn step_hover_transition(current: f32, hovered: bool, dt_secs: f32) -> f32 {
+    const HOVER_DURATION_SECS: f32 = 0.065; // 65 ms (within 50-80 ms target)
+    let step = (dt_secs.max(0.0) / HOVER_DURATION_SECS).clamp(0.0, 1.0);
+    if hovered {
+        (current + step).min(1.0)
+    } else {
+        (current - step).max(0.0)
+    }
+}
+
+/// Metadata & limits for any standardized EvertyUI numeric parameter control.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParameterControlSpec {
+    pub kind: ParameterControlKind,
+    pub min_value: f64,
+    pub max_value: f64,
+    pub default_value: f64,
+    pub step: f64,
+    pub fine_step: f64,
+    pub reset_on_double_click: bool,
+}
+
+impl ParameterControlSpec {
+    pub const RESET_TOOLTIP: &'static str = "Ctrl+Click — Reset to Default";
+
+    pub fn clamp(&self, value: f64) -> f64 {
+        let lo = self.min_value.min(self.max_value);
+        let hi = self.min_value.max(self.max_value);
+        if !lo.is_finite() || !hi.is_finite() { return 0.0; }
+        let value = if value.is_finite() { value } else if self.default_value.is_finite() { self.default_value } else { lo };
+        value.clamp(lo, hi)
+    }
+}
+
+/// Semantic result of a pointer/wheel/key gesture on a parameter control.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ParameterAction {
+    None,
+    Changed(f64),
+    ResetToDefault(f64),
+    BeginNumericEdit,
+    Committed(f64),
+    Cancelled(f64),
+}
+
+/// Stateful gesture handler enforcing Ctrl+Click reset priority, Shift fine control,
+/// PointerCapture safety, and Escape cancellation.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ParameterGesture {
+    active: bool,
+    reset_lock: bool,
+    initial_value: f64,
+    start_value: f64,
+    start_axis: f64,
+    current_value: f64,
+}
+
+impl ParameterGesture {
+    pub const FINE_MULTIPLIER: f64 = 0.2;
+
+    pub fn is_dragging(&self) -> bool {
+        self.active && !self.reset_lock
+    }
+
+    pub fn reset_locked(&self) -> bool {
+        self.reset_lock
+    }
+
+    pub fn pointer_down(
+        &mut self,
+        spec: &ParameterControlSpec,
+        current_value: f64,
+        axis_pos: f64,
+        modifiers: Modifiers,
+        is_double_click: bool,
+        on_numeric_readout: bool,
+    ) -> ParameterAction {
+        if modifiers.control {
+            let def = spec.clamp(spec.default_value);
+            self.active = false;
+            self.reset_lock = true;
+            self.initial_value = current_value;
+            self.current_value = def;
+            return ParameterAction::ResetToDefault(def);
+        }
+        if is_double_click {
+            if on_numeric_readout {
+                self.active = false;
+                self.reset_lock = false;
+                return ParameterAction::BeginNumericEdit;
+            }
+            if spec.reset_on_double_click {
+                let def = spec.clamp(spec.default_value);
+                self.active = false;
+                self.reset_lock = true;
+                self.initial_value = current_value;
+                self.current_value = def;
+                return ParameterAction::ResetToDefault(def);
+            }
+        }
+        self.active = true;
+        self.reset_lock = false;
+        self.initial_value = current_value;
+        self.start_value = current_value;
+        self.start_axis = axis_pos;
+        self.current_value = current_value;
+        ParameterAction::None
+    }
+
+    pub fn pointer_move(
+        &mut self,
+        spec: &ParameterControlSpec,
+        delta_axis: f64,
+        span_px: f64,
+        shift_fine: bool,
+    ) -> ParameterAction {
+        if self.reset_lock || !self.active {
+            return ParameterAction::None;
+        }
+        let range = spec.max_value - spec.min_value;
+        let sens = if shift_fine { Self::FINE_MULTIPLIER } else { 1.0 };
+        let delta = (delta_axis / span_px.max(1.0)) * range * sens;
+        let next = spec.clamp(self.start_value + delta);
+        self.current_value = next;
+        ParameterAction::Changed(next)
+    }
+
+    pub fn wheel(
+        &self,
+        spec: &ParameterControlSpec,
+        current_value: f64,
+        steps: f64,
+        shift_fine: bool,
+    ) -> ParameterAction {
+        let delta = steps * if shift_fine { spec.fine_step } else { spec.step };
+        ParameterAction::Changed(spec.clamp(current_value + delta))
+    }
+
+    pub fn pointer_up(&mut self) -> ParameterAction {
+        if self.reset_lock {
+            self.reset_lock = false;
+            self.active = false;
+            return ParameterAction::None;
+        }
+        if self.active {
+            self.active = false;
+            return ParameterAction::Committed(self.current_value);
+        }
+        ParameterAction::None
+    }
+
+    pub fn escape_cancel(&mut self) -> ParameterAction {
+        self.reset_lock = false;
+        if self.active {
+            self.active = false;
+            return ParameterAction::Cancelled(self.initial_value);
+        }
+        ParameterAction::None
     }
 }

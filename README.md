@@ -138,3 +138,36 @@ fn main() -> Result<(), String> {
 ## License / Лицензия
 
 This project is licensed under the [MIT License](LICENSE).
+
+## 0.4.0 consolidation preview (Draft)
+
+The new independent toolkit integrates shared design materials and workspace
+chrome from EvertyDesk, pointer/coordinate and parameter interaction from
+VAALI Studio, and exact translucent-span blending and item scrollbar geometry
+from EvertyMultiLink. Existing software rendering and safe text/password
+behavior remain the default. Native GPU and Win32-specific integration are not
+included in this preview.
+
+```bash
+cargo test --locked
+cargo check --locked --all-targets
+cargo run --example gallery
+```
+
+Gallery: toggle dark/light themes and decorative materials, open a keyboard-
+navigable popup menu, drag the parameter slider (Shift fine adjustment,
+Ctrl+click reset, Escape cancel), and view gradient/path clipping. The gallery
+uses only EvertyUI and the software presenter, not the EvertyDesk compositor.
+
+New public APIs include `DesignTokens`, `SurfaceMaterial`, `LinearGradient`,
+`PopupMenu`, `WorkspaceTitleBar`, `WorkspaceTabBar`, `InteractionEngine`,
+`ViewportTransform`, `ParameterGesture`, `ItemScrollbar`,
+`PaintBuilder::panel` and `PaintList::map_colors`. Use
+`AppRunner::with_system_fonts()` to opt into system font selection.
+`InputEvent` and `CursorIcon` have additional variants; downstream exhaustive
+matches must be updated if migrating voluntarily.
+
+**Status:** draft, not a verified release. The old 146-test README badge refers
+to the pre-consolidation baseline, not to this branch. See
+[consolidation provenance and acceptance checklist](docs/UPSTREAM_CONSOLIDATION.md)
+for exact donor revisions, decisions and outstanding checks.

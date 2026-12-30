@@ -1,0 +1,26 @@
+name: EvertyUI verification
+on:
+  pull_request:
+  push:
+    branches:
+      - feature/upstream-consolidation-20261230
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux window and font dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libx11-dev libxkbcommon-dev libwayland-dev fonts-dejavu-core fontconfig
+      - name: Test library and scenarios
+        run: cargo test --locked
+      - name: Compile gallery and benchmark targets
+        run: cargo check --locked --all-targets

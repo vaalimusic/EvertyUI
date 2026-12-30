@@ -19,6 +19,7 @@ pub enum CursorIcon {
     ResizeVertical,
     Grab,
     Grabbing,
+    Kind(crate::cursor::CursorKind),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -30,6 +31,9 @@ pub struct WindowMetricsChange {
 #[derive(Clone, Debug)]
 pub struct WindowState {
     pub scale: DpiScale,
+    pub window_origin: crate::ScreenPoint,
+    pub last_valid_pointer: Option<crate::LogicalPoint>,
+    pub os_drag_active: bool,
     pub physical_size: PhysicalSize,
     pub logical_size: crate::LogicalSize,
     pub focused: bool,
@@ -43,6 +47,9 @@ impl WindowState {
     pub fn new(physical_size: PhysicalSize, scale: DpiScale) -> Self {
         Self {
             scale,
+            window_origin: crate::ScreenPoint::ZERO,
+            last_valid_pointer: None,
+            os_drag_active: false,
             physical_size,
             logical_size: physical_size.to_logical(scale),
             focused: false,
@@ -51,6 +58,18 @@ impl WindowState {
             ime_enabled: false,
             metrics_generation: 0,
         }
+    }
+
+    pub fn set_window_origin(&mut self, origin: crate::ScreenPoint) {
+        self.window_origin = origin;
+    }
+
+    pub fn screen_to_window(&self, screen: crate::ScreenPoint) -> crate::WindowPoint {
+        screen.to_window(self.window_origin, self.scale)
+    }
+
+    pub fn window_to_screen(&self, window: crate::WindowPoint) -> crate::ScreenPoint {
+        window.to_screen(self.window_origin, self.scale)
     }
 
     pub fn update_metrics(
@@ -450,7 +469,10 @@ mod tests {
     fn window_close_handler_lifecycle_states() {
         // Case 1: no active task, no unsaved changes -> ready to close immediately
         let mut handler = WindowCloseHandler::new(false);
-        assert_eq!(handler.request_close(false, None, false), CloseStage::ReadyToClose);
+        assert_eq!(
+            handler.request_close(false, None, false),
+            CloseStage::ReadyToClose
+        );
 
         // Case 2: active task running -> defers close
         let mut handler = WindowCloseHandler::new(true);

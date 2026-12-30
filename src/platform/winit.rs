@@ -83,6 +83,9 @@ pub fn key(logical: &WinitKey, physical: PhysicalKey) -> Option<Key> {
         WinitKey::Named(NamedKey::PageDown) => Some(Key::PageDown),
         WinitKey::Named(NamedKey::Backspace) => Some(Key::Backspace),
         WinitKey::Named(NamedKey::Delete) => Some(Key::Delete),
+        WinitKey::Named(NamedKey::F2) => Some(Key::F2),
+        WinitKey::Named(NamedKey::F9) => Some(Key::F9),
+        WinitKey::Named(NamedKey::F11) => Some(Key::F11),
         WinitKey::Character(text) => text.chars().next().map(Key::Character),
         _ => None,
     };
@@ -115,6 +118,26 @@ pub fn ime_event(event: Ime) -> InputEvent {
     InputEvent::Ime(event)
 }
 
+/// A key action and its produced Unicode text are separate events. In
+/// particular, handlers consuming Key must still receive ordinary text.
+pub fn text_event(
+    text: Option<&str>,
+    state: ElementState,
+    modifiers: Modifiers,
+    composing: bool,
+) -> Option<InputEvent> {
+    if state != ElementState::Pressed
+        || composing
+        || modifiers.meta
+        || (modifiers.control && !modifiers.alt)
+        || (modifiers.alt && !modifiers.control)
+    {
+        return None;
+    }
+    let text: String = text?.chars().filter(|c| !c.is_control()).collect();
+    (!text.is_empty()).then_some(InputEvent::Text(text))
+}
+
 pub fn wheel_event(delta: MouseScrollDelta, scale: DpiScale) -> InputEvent {
     let (x, y, trackpad) = match delta {
         MouseScrollDelta::LineDelta(x, y) => (
@@ -142,6 +165,25 @@ pub fn cursor_icon(cursor: CursorIcon) -> ::winit::window::CursorIcon {
         CursorIcon::ResizeVertical => ::winit::window::CursorIcon::RowResize,
         CursorIcon::Grab => ::winit::window::CursorIcon::Grab,
         CursorIcon::Grabbing => ::winit::window::CursorIcon::Grabbing,
+        CursorIcon::Kind(kind) => match kind {
+            crate::CursorKind::Select => ::winit::window::CursorIcon::Default,
+            crate::CursorKind::Move => ::winit::window::CursorIcon::Move,
+            crate::CursorKind::ResizeLeft | crate::CursorKind::ResizeRight => {
+                ::winit::window::CursorIcon::EwResize
+            }
+            crate::CursorKind::ResizeVertical => ::winit::window::CursorIcon::NsResize,
+            crate::CursorKind::Stretch => ::winit::window::CursorIcon::ColResize,
+            crate::CursorKind::Split | crate::CursorKind::Marquee => {
+                ::winit::window::CursorIcon::Crosshair
+            }
+            crate::CursorKind::Draw
+            | crate::CursorKind::Erase
+            | crate::CursorKind::Duplicate
+            | crate::CursorKind::AutomationPoint
+            | crate::CursorKind::AutomationCurve => ::winit::window::CursorIcon::Pointer,
+            crate::CursorKind::Pan => ::winit::window::CursorIcon::Grab,
+            crate::CursorKind::Forbidden => ::winit::window::CursorIcon::NotAllowed,
+        },
     }
 }
 
@@ -149,6 +191,98 @@ pub fn cursor_icon(cursor: CursorIcon) -> ::winit::window::CursorIcon {
 mod tests {
     use super::*;
     use ::winit::keyboard::{KeyCode, NativeKeyCode};
+
+    #[test]
+    fn ordinary_text_is_unicode_and_independent_from_key_actions() {
+        assert_eq!(
+            text_event(
+                Some("Pяé🎹"),
+                ElementState::Pressed,
+                Modifiers::default(),
+                false
+            ),
+            Some(InputEvent::Text("Pяé🎹".into()))
+        );
+        assert_eq!(
+            text_event(
+                Some("A"),
+                ElementState::Pressed,
+                Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                },
+                false
+            ),
+            Some(InputEvent::Text("A".into()))
+        );
+        assert_eq!(
+            text_event(
+                Some("\r\n\t"),
+                ElementState::Pressed,
+                Modifiers::default(),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            text_event(
+                Some("x"),
+                ElementState::Released,
+                Modifiers::default(),
+                false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn shortcuts_do_not_type_and_preedit_has_one_commit_path() {
+        for modifiers in [
+            Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                meta: true,
+                ..Modifiers::default()
+            },
+        ] {
+            assert_eq!(
+                text_event(Some("q"), ElementState::Pressed, modifiers, false),
+                None
+            );
+        }
+        assert_eq!(
+            text_event(
+                Some("@"),
+                ElementState::Pressed,
+                Modifiers {
+                    control: true,
+                    alt: true,
+                    ..Modifiers::default()
+                },
+                false
+            ),
+            Some(InputEvent::Text("@".into()))
+        );
+        assert_eq!(
+            text_event(
+                Some("字"),
+                ElementState::Pressed,
+                Modifiers::default(),
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            ime_event(Ime::Commit("字".into())),
+            InputEvent::Ime(ImeEvent::Commit("字".into()))
+        );
+    }
 
     #[test]
     fn platform_tag_is_stable_and_desktop_scoped() {

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+use crate::materials::LinearGradient;
 use crate::{Color, DpiScale, LogicalPoint, LogicalRect, LogicalSize, PhysicalSize, TextLayout};
 use crate::{GlyphImage, TextSystem};
 
@@ -33,6 +34,11 @@ pub enum PaintOp {
     FillRect {
         rect: LogicalRect,
         color: Color,
+        radius: LogicalPxValue,
+    },
+    FillGradientRect {
+        rect: LogicalRect,
+        gradient: LinearGradient,
         radius: LogicalPxValue,
     },
     StrokeRect {
@@ -93,6 +99,28 @@ impl PaintList {
         self.commands.sort_by_key(|command| command.layer);
     }
 
+    /// Maps UI colors while preserving decoded image pixels and all paint geometry.
+    pub fn map_colors(&mut self, mut map: impl FnMut(Color) -> Color) {
+        for command in &mut self.commands {
+            let color = match &mut command.op {
+                PaintOp::FillRect { color, .. }
+                | PaintOp::StrokeRect { color, .. }
+                | PaintOp::StrokePath { color, .. }
+                | PaintOp::Text { color, .. } => Some(color),
+                PaintOp::Icon { tint, .. } => Some(tint),
+                PaintOp::FillGradientRect { gradient, .. } => {
+                    gradient.start = map(gradient.start);
+                    gradient.end = map(gradient.end);
+                    None
+                }
+                PaintOp::Image { .. } => None,
+            };
+            if let Some(color) = color {
+                *color = map(*color);
+            }
+        }
+    }
+
     pub fn into_commands(self) -> Vec<PaintCommand> {
         self.commands
     }
@@ -105,6 +133,7 @@ pub enum PaintError {
 
 #[derive(Default)]
 pub struct PaintBuilder {
+    origin: LogicalPoint,
     commands: Vec<PaintCommand>,
     clips: Vec<LogicalRect>,
     layer: PaintLayer,
@@ -154,6 +183,7 @@ impl PaintBuilder {
     }
 
     pub fn push_clip(&mut self, rect: LogicalRect) {
+        let rect = rect.translate(self.origin);
         let effective = self.clips.last().map_or(rect, |parent| parent.clip(rect));
         self.clips.push(effective);
     }
@@ -176,6 +206,14 @@ impl PaintBuilder {
         });
     }
 
+    pub fn fill_gradient_rect(&mut self, rect: LogicalRect, gradient: LinearGradient, radius: f64) {
+        self.push(PaintOp::FillGradientRect {
+            rect,
+            gradient,
+            radius: LogicalPxValue(non_negative(radius)),
+        });
+    }
+
     pub fn stroke_rect(&mut self, rect: LogicalRect, color: Color, width: f64, radius: f64) {
         self.push(PaintOp::StrokeRect {
             rect,
@@ -187,7 +225,11 @@ impl PaintBuilder {
 
     pub fn stroke_path(&mut self, points: Vec<LogicalPoint>, color: Color, width: f64) {
         if !points.is_empty() && width > 0.0 {
-            self.push(PaintOp::StrokePath { points, color, width: LogicalPxValue(width) });
+            self.push(PaintOp::StrokePath {
+                points,
+                color,
+                width: LogicalPxValue(width),
+            });
         }
     }
 
@@ -209,7 +251,37 @@ impl PaintBuilder {
         }
     }
 
-    fn push(&mut self, op: PaintOp) {
+    /// Local panel coordinates, clipped to a rectangle in the caller's coordinates.
+    pub fn panel(&mut self, bounds: LogicalRect, dx: f64, dy: f64, paint: impl FnOnce(&mut Self)) {
+        let previous_depth = self.base_clip_depth;
+        let previous_layer = self.layer;
+        let previous_len = self.clips.len();
+        self.push_clip(bounds);
+        self.base_clip_depth = self.clips.len();
+        let previous = self.origin;
+        self.origin = LogicalPoint::new(previous.x.0 + dx, previous.y.0 + dy);
+        paint(self);
+        self.origin = previous;
+        self.clips.truncate(previous_len);
+        self.base_clip_depth = previous_depth;
+        self.layer = previous_layer;
+    }
+
+    fn push(&mut self, mut op: PaintOp) {
+        if self.origin.x.0 != 0.0 || self.origin.y.0 != 0.0 {
+            let translate = |p: &mut LogicalPoint| {
+                *p = LogicalPoint::new(p.x.0 + self.origin.x.0, p.y.0 + self.origin.y.0);
+            };
+            match &mut op {
+                PaintOp::Text { origin, .. } => translate(origin),
+                PaintOp::StrokePath { points, .. } => points.iter_mut().for_each(translate),
+                PaintOp::FillRect { rect, .. }
+                | PaintOp::FillGradientRect { rect, .. }
+                | PaintOp::Image { rect, .. }
+                | PaintOp::StrokeRect { rect, .. }
+                | PaintOp::Icon { rect, .. } => *rect = rect.translate(self.origin),
+            }
+        }
         self.commands.push(PaintCommand {
             layer: self.layer,
             clip: self.clips.last().copied(),
@@ -240,6 +312,45 @@ pub struct BitmapIcon {
     pub rgba: Arc<[u8]>,
 }
 
+impl BitmapIcon {
+    /// Rasterize a standalone SVG into straight-alpha pixels at the requested size.
+    pub fn from_svg(svg: &str, width: u32, height: u32) -> Result<Self, &'static str> {
+        let tree = parse_svg_icon(svg)?;
+        rasterize_svg_icon(&tree, width, height).ok_or("invalid SVG icon dimensions")
+    }
+}
+
+fn parse_svg_icon(svg: &str) -> Result<resvg::usvg::Tree, &'static str> {
+    resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default())
+        .map_err(|_| "invalid SVG icon")
+}
+
+fn rasterize_svg_icon(tree: &resvg::usvg::Tree, width: u32, height: u32) -> Option<BitmapIcon> {
+    if width == 0 || height == 0 || width > 512 || height > 512 {
+        return None;
+    }
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
+    resvg::render(
+        tree,
+        resvg::tiny_skia::Transform::from_scale(
+            width as f32 / tree.size().width(),
+            height as f32 / tree.size().height(),
+        ),
+        &mut pixmap.as_mut(),
+    );
+    let mut rgba = pixmap.take();
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        let alpha = u32::from(pixel[3]);
+        for channel in &mut pixel[..3] {
+            *channel = ((u32::from(*channel) * 255 + alpha / 2)
+                .checked_div(alpha)
+                .unwrap_or(0))
+            .min(255) as u8;
+        }
+    }
+    Some(BitmapIcon { width, height, rgba: Arc::from(rgba) })
+}
+
 /// Raster capacity that is always kept; smaller targets never trigger a shrink.
 const RETAINED_RASTER_BYTES: usize = 4 * 1024 * 1024;
 
@@ -252,6 +363,7 @@ pub struct Rgba8Renderer {
     icons: HashMap<IconId, BitmapIcon>,
     svg_icons: HashMap<IconId, resvg::usvg::Tree>,
     svg_cache: HashMap<(IconId, u32, u32), BitmapIcon>,
+    span_blend: Option<(Color, [[u8; 256]; 3])>,
 }
 
 impl Default for Rgba8Renderer {
@@ -269,6 +381,7 @@ impl Rgba8Renderer {
             icons: HashMap::new(),
             svg_icons: HashMap::new(),
             svg_cache: HashMap::new(),
+            span_blend: None,
         }
     }
 
@@ -293,15 +406,19 @@ impl Rgba8Renderer {
     /// Keep vector source; rasterize once per actual snapped physical size.
     /// Cache is bounded and shared by all users of this renderer, including DPI changes.
     pub fn register_svg_icon(&mut self, id: IconId, svg: &str) -> Result<(), &'static str> {
-        let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default())
-            .map_err(|_| "invalid SVG icon")?;
+        let tree = parse_svg_icon(svg)?;
         self.svg_icons.insert(id, tree);
         self.icons.remove(&id);
         self.svg_cache.retain(|(cached, _, _), _| *cached != id);
         Ok(())
     }
 
-    fn icon_at_size(&mut self, id: IconId, width: u32, height: u32) -> Option<BitmapIcon> {
+    pub(crate) fn icon_at_size(
+        &mut self,
+        id: IconId,
+        width: u32,
+        height: u32,
+    ) -> Option<BitmapIcon> {
         if let Some(icon) = self.icons.get(&id) {
             return Some(icon.clone());
         }
@@ -309,35 +426,8 @@ impl Rgba8Renderer {
         if let Some(icon) = self.svg_cache.get(&key) {
             return Some(icon.clone());
         }
-        // Icons are small UI assets; never allocate an unbounded raster on malformed geometry.
-        if width == 0 || height == 0 || width > 512 || height > 512 {
-            return None;
-        }
         let tree = self.svg_icons.get(&id)?;
-        let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
-        resvg::render(
-            tree,
-            resvg::tiny_skia::Transform::from_scale(
-                width as f32 / tree.size().width(),
-                height as f32 / tree.size().height(),
-            ),
-            &mut pixmap.as_mut(),
-        );
-        let mut rgba = pixmap.take();
-        for pixel in rgba.as_chunks_mut::<4>().0 {
-            let alpha = u32::from(pixel[3]);
-            for channel in &mut pixel[..3] {
-                *channel = ((u32::from(*channel) * 255 + alpha / 2)
-                    .checked_div(alpha)
-                    .unwrap_or(0))
-                .min(255) as u8;
-            }
-        }
-        let icon = BitmapIcon {
-            width,
-            height,
-            rgba: Arc::from(rgba),
-        };
+        let icon = rasterize_svg_icon(tree, width, height)?;
         if self.svg_cache.len() >= 128 {
             self.svg_cache.clear();
         }
@@ -397,7 +487,8 @@ impl Rgba8Renderer {
                         .map(|x| {
                             (((x as f64 + 0.5 - physical.origin.x.0) / physical.size.width.0)
                                 * (*width as f64))
-                                .clamp(0.0, (*width - 1) as f64) as usize
+                                .clamp(0.0, (*width - 1) as f64)
+                                as usize
                                 * 4
                         })
                         .collect();
@@ -407,23 +498,29 @@ impl Rgba8Renderer {
                     for y in top.max(cy0)..bottom.min(cy1) {
                         let sy = (((y as f64 + 0.5 - physical.origin.y.0) / physical.size.height.0)
                             * (*height as f64))
-                            .clamp(0.0, (*height - 1) as f64) as usize;
+                            .clamp(0.0, (*height - 1) as f64)
+                            as usize;
                         let source_row = &rgba[sy * row_bytes..(sy + 1) * row_bytes];
                         let destination = (y as u32 * self.width + x_start as u32) as usize * 4;
                         if one_to_one {
                             let run = &source_row[columns[0]..columns[0] + columns.len() * 4];
                             if run.iter().skip(3).step_by(4).all(|&alpha| alpha == u8::MAX) {
-                                self.pixels[destination..destination + run.len()].copy_from_slice(run);
+                                self.pixels[destination..destination + run.len()]
+                                    .copy_from_slice(run);
                                 continue;
                             }
                         }
                         for (k, &offset) in columns.iter().enumerate() {
                             let pixel = &source_row[offset..offset + 4];
-                            let target = &mut self.pixels[destination + k * 4..destination + k * 4 + 4];
+                            let target =
+                                &mut self.pixels[destination + k * 4..destination + k * 4 + 4];
                             match pixel[3] {
                                 0 => {}
                                 u8::MAX => target.copy_from_slice(pixel),
-                                _ => blend_over(target, Color::rgba(pixel[0], pixel[1], pixel[2], pixel[3])),
+                                _ => blend_over(
+                                    target,
+                                    Color::rgba(pixel[0], pixel[1], pixel[2], pixel[3]),
+                                ),
                             }
                         }
                     }
@@ -436,13 +533,24 @@ impl Rgba8Renderer {
             } => {
                 self.paint_rect(*rect, command.clip, scale, *color, radius.0, 0.0);
             }
+            PaintOp::FillGradientRect {
+                rect,
+                gradient,
+                radius,
+            } => {
+                self.paint_gradient_rect(*rect, command.clip, scale, *gradient, radius.0);
+            }
             PaintOp::StrokeRect {
                 rect,
                 color,
                 width,
                 radius,
             } => self.paint_rect(*rect, command.clip, scale, *color, radius.0, width.0),
-            PaintOp::StrokePath { points, color, width } => {
+            PaintOp::StrokePath {
+                points,
+                color,
+                width,
+            } => {
                 self.paint_path(points, command.clip, scale, *color, width.0);
             }
             PaintOp::Text {
@@ -456,24 +564,47 @@ impl Rgba8Renderer {
         }
     }
 
-    fn paint_path(&mut self, points: &[LogicalPoint], clip: Option<LogicalRect>, scale: DpiScale, color: Color, width: f64) {
+    fn paint_path(
+        &mut self,
+        points: &[LogicalPoint],
+        clip: Option<LogicalRect>,
+        scale: DpiScale,
+        color: Color,
+        width: f64,
+    ) {
         use resvg::tiny_skia as skia;
+        if points.is_empty() || !width.is_finite() || width <= 0.0 ||
+            points.iter().any(|point| !point.x.0.is_finite() || !point.y.0.is_finite()) { return; }
         let first = points[0];
         let radius = width * 0.5;
         if points.len() == 1 {
-            self.paint_rect(LogicalRect::from_xywh(first.x.0 - radius, first.y.0 - radius, width, width),
-                clip, scale, color, radius, 0.0);
+            self.paint_rect(
+                LogicalRect::from_xywh(first.x.0 - radius, first.y.0 - radius, width, width),
+                clip,
+                scale,
+                color,
+                radius,
+                0.0,
+            );
             return;
         }
-        let (l, t, r, b) = points.iter().fold((first.x.0, first.y.0, first.x.0, first.y.0), |(l, t, r, b), p| {
-            (l.min(p.x.0), t.min(p.y.0), r.max(p.x.0), b.max(p.y.0))
-        });
+        let (l, t, r, b) = points.iter().fold(
+            (first.x.0, first.y.0, first.x.0, first.y.0),
+            |(l, t, r, b), p| (l.min(p.x.0), t.min(p.y.0), r.max(p.x.0), b.max(p.y.0)),
+        );
         let pad = radius + 1.0;
         let bounds = LogicalRect::from_xywh(l - pad, t - pad, r - l + 2.0 * pad, b - t + 2.0 * pad);
         let bounds = clip.map_or(bounds, |clip| bounds.clip(clip));
         let (l, t, r, b) = rect_to_bounds(bounds.to_physical(scale), self.width, self.height);
-        let Some(mut mask) = skia::Pixmap::new((r - l).max(0) as u32, (b - t).max(0) as u32) else { return };
-        let local = |p: LogicalPoint| ((p.x.0 * scale.get() - l as f64) as f32, (p.y.0 * scale.get() - t as f64) as f32);
+        let Some(mut mask) = skia::Pixmap::new((r - l).max(0) as u32, (b - t).max(0) as u32) else {
+            return;
+        };
+        let local = |p: LogicalPoint| {
+            (
+                (p.x.0 * scale.get() - l as f64) as f32,
+                (p.y.0 * scale.get() - t as f64) as f32,
+            )
+        };
         let (x, y) = local(first);
         let mut path = skia::PathBuilder::new();
         path.move_to(x, y);
@@ -488,15 +619,95 @@ impl Rgba8Renderer {
             line_join: skia::LineJoin::Round,
             ..Default::default()
         };
-        mask.stroke_path(&path, &skia::Paint::default(), &stroke, skia::Transform::identity(), None);
+        mask.stroke_path(
+            &path,
+            &skia::Paint::default(),
+            &stroke,
+            skia::Transform::identity(),
+            None,
+        );
         let stride = self.width as usize * 4;
         for (row, coverage) in mask.data().chunks_exact((r - l) as usize * 4).enumerate() {
             let start = (t as usize + row) * stride + l as usize * 4;
             for (col, &alpha) in coverage.iter().skip(3).step_by(4).enumerate() {
                 if alpha != 0 {
                     let at = start + col * 4;
-                    blend_over(&mut self.pixels[at..at + 4], color.with_opacity(alpha as f32 / 255.0));
+                    blend_over(
+                        &mut self.pixels[at..at + 4],
+                        color.with_opacity(alpha as f32 / 255.0),
+                    );
                 }
+            }
+        }
+    }
+
+    fn paint_gradient_rect(
+        &mut self,
+        rect: LogicalRect,
+        clip: Option<LogicalRect>,
+        scale: DpiScale,
+        gradient: LinearGradient,
+        radius: f64,
+    ) {
+        let snapped = scale.snap_rect(rect);
+        let physical = snapped.to_physical(scale);
+        let clip = clip.unwrap_or_else(|| {
+            LogicalRect::from_xywh(
+                0.0,
+                0.0,
+                scale.to_logical(crate::PhysicalPx(self.width as f64)).0,
+                scale.to_logical(crate::PhysicalPx(self.height as f64)).0,
+            )
+        });
+        let clip = scale.snap_rect(clip).to_physical(scale);
+        let left = physical.origin.x.0.round() as i32;
+        let top = physical.origin.y.0.round() as i32;
+        let right = (physical.origin.x.0 + physical.size.width.0).round() as i32;
+        let bottom = (physical.origin.y.0 + physical.size.height.0).round() as i32;
+        let clip_left = clip.origin.x.0.round() as i32;
+        let clip_top = clip.origin.y.0.round() as i32;
+        let clip_right = (clip.origin.x.0 + clip.size.width.0).round() as i32;
+        let clip_bottom = (clip.origin.y.0 + clip.size.height.0).round() as i32;
+        let x0 = left.max(clip_left).max(0);
+        let y0 = top.max(clip_top).max(0);
+        let x1 = right.min(clip_right).min(self.width as i32);
+        let y1 = bottom.min(clip_bottom).min(self.height as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let (width, height) = (right - left, bottom - top);
+        let radius_px = (radius * scale.get())
+            .max(0.0)
+            .min(f64::from(width.min(height)) / 2.0);
+        let shape = RoundedShape::new(width, height, radius_px, 0);
+        let inv_w = if width > 1 { 1.0 / (width - 1) as f32 } else { 0.0 };
+        let inv_h = if height > 1 { 1.0 / (height - 1) as f32 } else { 0.0 };
+        for y in y0..y1 {
+            let row = y - top;
+            let v = row as f32 * inv_h;
+            let in_band = radius_px > 0.0 && shape.is_band(row);
+            if !in_band && matches!(gradient.direction, crate::materials::GradientDirection::Vertical) {
+                let color = gradient.sample(0.0, v);
+                self.fill_span(y, x0, x1, color);
+                continue;
+            }
+            for x in x0..x1 {
+                let col = x - left;
+                let cov = if in_band && (col < shape.zone || col >= width - shape.zone) {
+                    shape.coverage(col, row)
+                } else {
+                    1.0
+                };
+                if cov <= 0.0 {
+                    continue;
+                }
+                let u = col as f32 * inv_w;
+                let mut color = gradient.sample(u, v);
+                if cov < 1.0 {
+                    color = color.with_opacity(cov as f32);
+                }
+                let idx = (y as u32 * self.width + x as u32) as usize * 4;
+                blend_over(&mut self.pixels[idx..idx + 4], color);
             }
         }
     }
@@ -612,10 +823,36 @@ impl Rgba8Renderer {
         } else if color.0[3] == 0 {
             // Fully transparent: nothing to paint.
         } else {
+            if self.span_blend.as_ref().map(|(source, _)| *source) != Some(color) {
+                // A short, one-off span costs less to blend directly than to build 768 entries.
+                if xb - xa < 32 {
+                    let row_start = ((y as usize * self.width as usize) + xa as usize) * 4;
+                    let row_end = row_start + (xb - xa) as usize * 4;
+                    for pixel in self.pixels[row_start..row_end].chunks_exact_mut(4) {
+                        blend_over(pixel, color);
+                    }
+                    return;
+                }
+                let tables = color_tables();
+                let alpha = f64::from(color.0[3]) / 255.0;
+                let inverse = 1.0 - alpha;
+                let lookup = std::array::from_fn(|channel| {
+                    let source = tables.srgb_to_linear[color.0[channel] as usize] * alpha;
+                    std::array::from_fn(|destination| {
+                        linear_to_srgb(source + tables.srgb_to_linear[destination] * inverse)
+                    })
+                });
+                self.span_blend = Some((color, lookup));
+            }
+            let lookup = &self.span_blend.as_ref().unwrap().1;
             let row_start = ((y as usize * self.width as usize) + xa as usize) * 4;
             let row_end = row_start + (xb - xa) as usize * 4;
             for pixel in self.pixels[row_start..row_end].as_chunks_mut::<4>().0 {
-                if pixel[3] == 0 {
+                if pixel[3] == u8::MAX {
+                    pixel[0] = lookup[0][pixel[0] as usize];
+                    pixel[1] = lookup[1][pixel[1] as usize];
+                    pixel[2] = lookup[2][pixel[2] as usize];
+                } else if pixel[3] == 0 {
                     pixel.copy_from_slice(&color.0);
                 } else {
                     blend_over(pixel, color);
@@ -1465,6 +1702,28 @@ mod tests {
         untouched.pixels.copy_from_slice(&destination);
         untouched.fill_span(0, 0, 4, Color::rgba(1, 2, 3, 0));
         assert_eq!(untouched.pixels, destination);
+    }
+
+    #[test]
+    fn cached_span_transfer_matches_reference_for_all_channel_values_and_color_changes() {
+        let mut spans = Rgba8Renderer::new();
+        spans.resize(256, 1).unwrap();
+        for color in [
+            Color::rgba(0, 0, 0, 180),
+            Color::rgba(40, 210, 120, 128),
+            Color::rgba(255, 255, 255, 1),
+            Color::rgba(0, 0, 0, 180),
+        ] {
+            for (i, pixel) in spans.pixels.chunks_exact_mut(4).enumerate() {
+                pixel.copy_from_slice(&[i as u8, (255 - i) as u8, i as u8, 255]);
+            }
+            let mut expected = spans.pixels.clone();
+            for pixel in expected.chunks_exact_mut(4) {
+                blend_over(pixel, color);
+            }
+            spans.fill_span(0, 0, 256, color);
+            assert_eq!(spans.pixels, expected);
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::{
-    renderer::Renderer, CursorIcon, DpiScale, HitRegion, InputEvent, LogicalPoint, LogicalRect,
+    renderer::Renderer, CursorIcon, DpiScale, HitRegion, InputEvent, LogicalRect,
     PhysicalSize, Rgba8Renderer, TextSystem, Theme, WindowCloseHandler, WindowState,
 };
 use winit::application::ApplicationHandler;
@@ -213,6 +213,12 @@ impl<H: AppHandler> AppRunner<H> {
             cursor: CursorIcon::Default,
             exit_requested: false,
         }
+    }
+
+    /// Opt in to platform-native font family selection.
+    pub fn with_system_fonts(mut self) -> Self {
+        self.text = TextSystem::for_desktop_ui();
+        self
     }
 
     pub fn with_theme(mut self, theme: Theme) -> Self {
@@ -425,7 +431,8 @@ impl<H: AppHandler> ApplicationHandler<H::UserEvent> for AppRunner<H> {
                 let scale = self.state.scale;
                 let logical = crate::platform::winit::pointer_position(position, scale);
                 let event = InputEvent::PointerMoved(logical);
-                let routed = self.input.route(event.clone(), &self.hit_regions);
+                let previous_hover = self.input.hovered;
+                self.input.route(event.clone(), &self.hit_regions);
 
                 let icon = crate::resolve_cursor(logical, &self.hit_regions);
                 if icon != self.cursor {
@@ -439,19 +446,21 @@ impl<H: AppHandler> ApplicationHandler<H::UserEvent> for AppRunner<H> {
                     input: &mut self.input,
                     close_handler: &mut self.close_handler,
                 };
-                if self.handler.on_input(&event, &mut ctx) || routed.target.is_some() {
+                if self.handler.on_input(&event, &mut ctx) || self.input.hovered != previous_hover || !self.input.buttons_down.is_empty() {
                     window.request_redraw();
                 }
             }
             winit::event::WindowEvent::CursorLeft { .. } => {
-                self.input.hovered = None;
+                let event = InputEvent::PointerCancel;
+                self.input.route(event.clone(), &self.hit_regions);
+                self.cursor = CursorIcon::Default;
+                window.set_cursor(crate::platform::winit::cursor_icon(self.cursor));
                 let mut ctx = AppWindowContext {
                     window,
                     state: &mut self.state,
                     input: &mut self.input,
                     close_handler: &mut self.close_handler,
                 };
-                let event = InputEvent::PointerMoved(LogicalPoint::new(-10000.0, -10000.0));
                 let _ = self.handler.on_input(&event, &mut ctx);
                 window.request_redraw();
             }
@@ -503,6 +512,33 @@ impl<H: AppHandler> ApplicationHandler<H::UserEvent> for AppRunner<H> {
                         window.request_redraw();
                     }
                 }
+                if let Some(input_event) = crate::platform::winit::text_event(
+                    event.text.as_deref(), event.state, mods, self.input.ime_composing,
+                ) {
+                    let routed = self.input.route(input_event.clone(), &self.hit_regions);
+                    let mut ctx = AppWindowContext {
+                        window, state: &mut self.state, input: &mut self.input,
+                        close_handler: &mut self.close_handler,
+                    };
+                    if self.handler.on_input(&input_event, &mut ctx) || routed.target.is_some() {
+                        window.request_redraw();
+                    }
+                }
+            }
+            native @ (winit::event::WindowEvent::HoveredFile(_)
+                | winit::event::WindowEvent::DroppedFile(_)
+                | winit::event::WindowEvent::HoveredFileCancelled) => {
+                let event = match native {
+                    winit::event::WindowEvent::HoveredFile(path) => InputEvent::FileHovered(path),
+                    winit::event::WindowEvent::DroppedFile(path) => InputEvent::FileDropped(path),
+                    _ => InputEvent::FileHoverCancelled,
+                };
+                self.input.route(event.clone(), &self.hit_regions);
+                let mut ctx = AppWindowContext {
+                    window, state: &mut self.state, input: &mut self.input,
+                    close_handler: &mut self.close_handler,
+                };
+                if self.handler.on_input(&event, &mut ctx) { window.request_redraw(); }
             }
             winit::event::WindowEvent::Ime(ime) => {
                 let event = crate::platform::winit::ime_event(ime);

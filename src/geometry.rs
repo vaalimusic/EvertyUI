@@ -245,6 +245,141 @@ impl PhysicalRect {
     }
 }
 
+/// Virtual desktop coordinates in physical device pixels. May be negative on multi-monitor setups.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScreenPoint {
+    pub x: PhysicalPx,
+    pub y: PhysicalPx,
+}
+
+impl ScreenPoint {
+    pub const ZERO: Self = Self::new(0.0, 0.0);
+
+    pub const fn new(x: f64, y: f64) -> Self {
+        Self {
+            x: PhysicalPx(x),
+            y: PhysicalPx(y),
+        }
+    }
+
+    pub fn to_window(self, window_origin: Self, scale: DpiScale) -> WindowPoint {
+        let local_phys = PhysicalPoint::new(self.x.0 - window_origin.x.0, self.y.0 - window_origin.y.0);
+        WindowPoint::from_logical(local_phys.to_logical(scale))
+    }
+}
+
+/// Rectangle in virtual desktop physical coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScreenRect {
+    pub origin: ScreenPoint,
+    pub size: PhysicalSize,
+}
+
+impl ScreenRect {
+    pub const fn from_xywh(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            origin: ScreenPoint::new(x, y),
+            size: PhysicalSize::new(width, height),
+        }
+    }
+}
+
+/// Top-left client-area coordinates in window logical pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WindowPoint {
+    pub x: LogicalPx,
+    pub y: LogicalPx,
+}
+
+impl WindowPoint {
+    pub const ZERO: Self = Self::new(0.0, 0.0);
+
+    pub const fn new(x: f64, y: f64) -> Self {
+        Self {
+            x: LogicalPx(x),
+            y: LogicalPx(y),
+        }
+    }
+
+    pub const fn from_logical(point: LogicalPoint) -> Self {
+        Self::new(point.x.0, point.y.0)
+    }
+
+    pub const fn to_logical(self) -> LogicalPoint {
+        LogicalPoint::new(self.x.0, self.y.0)
+    }
+
+    pub fn to_physical(self, scale: DpiScale) -> PhysicalPoint {
+        self.to_logical().to_physical(scale)
+    }
+
+    pub fn to_screen(self, window_origin: ScreenPoint, scale: DpiScale) -> ScreenPoint {
+        let phys = self.to_physical(scale);
+        ScreenPoint::new(window_origin.x.0 + phys.x.0, window_origin.y.0 + phys.y.0)
+    }
+}
+
+/// Coordinates local to a widget or docked panel in logical pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WidgetPoint {
+    pub x: LogicalPx,
+    pub y: LogicalPx,
+}
+
+impl WidgetPoint {
+    pub const ZERO: Self = Self::new(0.0, 0.0);
+
+    pub const fn new(x: f64, y: f64) -> Self {
+        Self {
+            x: LogicalPx(x),
+            y: LogicalPx(y),
+        }
+    }
+
+    pub const fn to_logical(self) -> LogicalPoint {
+        LogicalPoint::new(self.x.0, self.y.0)
+    }
+}
+
+/// Coordinates inside a scrollable, zoomable editor canvas in logical pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CanvasPoint {
+    pub x: LogicalPx,
+    pub y: LogicalPx,
+}
+
+impl CanvasPoint {
+    pub const ZERO: Self = Self::new(0.0, 0.0);
+
+    pub const fn new(x: f64, y: f64) -> Self {
+        Self {
+            x: LogicalPx(x),
+            y: LogicalPx(y),
+        }
+    }
+
+    pub const fn to_logical(self) -> LogicalPoint {
+        LogicalPoint::new(self.x.0, self.y.0)
+    }
+}
+
+/// Continuous musical coordinates `(tick, lane_or_pitch)` decoupled from screen pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MusicalPoint {
+    pub tick: f64,
+    pub value: f64,
+}
+
+impl MusicalPoint {
+    pub const fn new(tick: f64, value: f64) -> Self {
+        Self { tick, value }
+    }
+
+    pub fn non_negative_tick_u64(self) -> u64 {
+        self.tick.max(0.0).floor() as u64
+    }
+}
+
 /// Min/max layout constraints. Max is inclusive; `None` means unbounded.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Constraints {
